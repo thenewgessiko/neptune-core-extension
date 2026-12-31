@@ -29,9 +29,9 @@ for name in list(PINS)[1:]:
     shutil.copyfile(jar, libs / (name+'.jar'))
 
 with (core / 'ext/build.gradle.kts').open('a') as f:
-    f.write('
+    f.write('''
 dependencies { implementation(fileTree("libs") { include("*.jar") }) }
-')
+''')
 
 pkg = 'dev.brahmkshatriya.echo.extension'
 src = core / 'ext/src/main/java' / pkg.replace('.', '/')
