@@ -1,0 +1,37 @@
+name: Neptune Core dev
+on:
+  push:
+    branches: [dev]
+permissions:
+  contents: read
+concurrency:
+  group: neptune-core-dev
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: |
+            17
+            21
+      - name: Compile embedded clients and assemble Neptune Core
+        run: python3 -u integrate.py
+      - name: Inspect Android package
+        run: |
+          unzip -t neptune_core-*.eapk
+          unzip -p neptune_core-*.eapk 'classes*.dex' | strings > symbols.txt
+          for entry in NeptuneCore SpotifyExtension DeezerExtension YoutubeExtension SoundCloudExtension CombineExtension; do
+            grep -Fq "/$entry;" symbols.txt || exit 1
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: neptune_core-v1.0.0-dev.1
+          path: neptune_core-*.eapk
+          if-no-files-found: error
