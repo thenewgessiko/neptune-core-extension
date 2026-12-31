@@ -22,11 +22,15 @@ for name, revision in PINS.items():
 core = ROOT / 'combine'
 libs = core / 'ext/libs'
 libs.mkdir(exist_ok=True)
-for name in list(PINS)[1:]:
+def build_provider(name):
     folder = ROOT / name
-    sp.run(['bash','gradlew',':ext:shadowJar','--no-daemon','--console=plain'],cwd=folder,check=True)
-    jar, = (folder / 'ext/build/libs').glob('*.jar')
+    sp.run(['bash','gradlew',':ext:shadowJar','--max-workers=2','--no-daemon','--console=plain'],cwd=folder,check=True)
+    jar, = (folder / 'ext/build/libs').glob('*-all.jar')
     shutil.copyfile(jar, libs / (name+'.jar'))
+
+from concurrent.futures import ThreadPoolExecutor
+with ThreadPoolExecutor(max_workers=2) as pool:
+    list(pool.map(build_provider, list(PINS)[1:]))
 
 with (core / 'ext/build.gradle.kts').open('a') as f:
     f.write('''
@@ -53,7 +57,7 @@ s = s[:s.index('    // --- MusicExtensionsProvider ---')] + '''    internal val 
     private fun awaitExtensions() = providers.all
 
 ''' + s[s.index('    private suspend fun getMetadataExtension'):]
-replace('this.settings = settings','this.settings = settings\n        providers.configure(settings)')
+replace('this.settings = settings','this.settings = settings\n        providers.configure(settings)\n        if (settings.getString("core_defaults") == null) {\n            settings.putString(KEY_STREAM_EXT, "deezer")\n            settings.putString(KEY_STREAM_EXT + "_1", "Youtube_music")\n            settings.putString(KEY_STREAM_EXT + "_2", "soundcloud")\n            settings.putString("core_defaults", "1")\n        }')
 replace('instance.value().getOrThrow() as T','client as T')
 replace('instance.value().getOrNull() as? T','client as? T')
 replace('"echo_combine"','"neptune_core"')
@@ -61,18 +65,22 @@ replace('val streamExtensions = extensions','val streamExtensions = extensions.d
 replace('val extIds = extensions.map','val extIds = extensions.take(1).map')
 replace('val extNames = extensions.map','val extNames = extensions.take(1).map')
 replace('return getSelectedExtension(KEY_METADATA_EXT)','return providers.all.first()')
-replace('val id = runCatching { settings.getString(key) }.getOrNull()', 'val id = runCatching { settings.getString(key) }.getOrNull() ?: providers.all.getOrNull(i + 1)?.id')
 main.write_text(s)
 (src/'NeptuneCore.kt').write_text('''package dev.brahmkshatriya.echo.extension
 
-import dev.brahmkshatriya.echo.extension.engine.CombineExtension
 import dev.brahmkshatriya.echo.common.clients.ExtensionClient
 import dev.brahmkshatriya.echo.common.clients.LoginClient
 import dev.brahmkshatriya.echo.common.models.User
 import dev.brahmkshatriya.echo.common.providers.GlobalSettingsProvider
 import dev.brahmkshatriya.echo.common.settings.Settings
-import java.lang.reflect.Proxy
-import java.lang.reflect.InvocationTargetException
+import dev.brahmkshatriya.echo.common.helpers.WebViewRequest
+import dev.brahmkshatriya.echo.common.models.NetworkRequest
+import dev.brahmkshatriya.echo.common.settings.Setting
+import dev.brahmkshatriya.echo.common.settings.SettingList
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.decodeFromString
+import dev.brahmkshatriya.echo.extension.engine.CombineExtension
 
 internal class LocalMusic(val id: String, val name: String, val client: ExtensionClient)
 
@@ -96,25 +104,83 @@ internal class CoreProviders {
         }
     }
 
-    private fun scoped(base: Settings, id: String): Settings {
-        val type = Settings::class.java
-        return Proxy.newProxyInstance(type.classLoader, arrayOf(type)) { _, method, args ->
-            val params = args?.mapIndexed { index, value ->
-                if (index == 0 && value is String) "neptune.$id.$value" else value
-            }?.toTypedArray() ?: emptyArray()
-            try {
-                method.invoke(base, *params)
-            } catch (e: InvocationTargetException) {
-                throw e.targetException
-            }
-        } as Settings
+    private fun scoped(base: Settings, id: String): Settings = object : Settings {
+        private fun scope(key: String) = "neptune.$id.$key"
+        override fun getString(key: String) = base.getString(scope(key))
+        override fun putString(key: String, value: String?) = base.putString(scope(key), value)
+        override fun getStringSet(key: String) = base.getStringSet(scope(key))
+        override fun putStringSet(key: String, value: Set<String>?) = base.putStringSet(scope(key), value)
+        override fun getInt(key: String) = base.getInt(scope(key))
+        override fun putInt(key: String, value: Int?) = base.putInt(scope(key), value)
+        override fun getBoolean(key: String) = base.getBoolean(scope(key))
+        override fun putBoolean(key: String, value: Boolean?) = base.putBoolean(scope(key), value)
     }
 }
 
-class NeptuneCore : CombineExtension(), LoginClient.WebView {
-    override val webViewRequest get() = providers.spotify.webViewRequest
-    override fun setLoginUser(user: User?) = providers.spotify.setLoginUser(user)
-    override suspend fun getCurrentUser(): User? = providers.spotify.getCurrentUser()
+class NeptuneCore : CombineExtension(), LoginClient.WebView, LoginClient.CustomInput {
+    private lateinit var preferences: Settings
+    @Volatile private var sessions = emptyMap<String, User>()
+    private val target get() = providers.all.firstOrNull {
+        it.id == preferences.getString("core_login_provider")
+    } ?: providers.all.first()
+
+    override fun setSettings(settings: Settings) {
+        preferences = settings
+        super.setSettings(settings)
+    }
+
+    override suspend fun getSettingItems(): List<Setting> = listOf(
+        SettingList("Login provider", "core_login_provider",
+            "Select a service, then use Add account. Connected: " +
+                providers.all.filter { it.id in sessions }.joinToString { it.name }.ifEmpty { "—" },
+            providers.all.map { it.name }, providers.all.map { it.id }, 0)
+    ) + super.getSettingItems()
+
+    // Only the host account store receives the private session payload.
+    private fun merge(id: String, users: List<User>?) = users?.map { user ->
+        val next = sessions + (id to user)
+        User("neptune_core_profile", "Neptune Core",
+            subtitle = providers.all.filter { it.id in next }.joinToString { it.name },
+            extras = next.mapValues { Json.encodeToString(it.value) })
+    }
+
+    override val webViewRequest: WebViewRequest<List<User>> get() {
+        val selected = target
+        val request = (selected.client as LoginClient.WebView).webViewRequest
+        return when (request) {
+            is WebViewRequest.Cookie -> object : WebViewRequest.Cookie<List<User>> by request {
+                override suspend fun onStop(url: NetworkRequest, cookie: String) =
+                    merge(selected.id, request.onStop(url, cookie))
+            }
+            is WebViewRequest.Headers -> object : WebViewRequest.Headers<List<User>> by request {
+                override suspend fun onStop(requests: List<NetworkRequest>) =
+                    merge(selected.id, request.onStop(requests))
+            }
+            else -> error("Unsupported provider login")
+        }
+    }
+
+    override val forms get() = if (target.id == "deezer") providers.deezer.forms else emptyList()
+    override suspend fun onLogin(key: String, data: Map<String, String?>): List<User> {
+        require(target.id == "deezer")
+        return merge("deezer", providers.deezer.onLogin(key, data)).orEmpty()
+    }
+
+    @Synchronized override fun setLoginUser(user: User?) {
+        val next = providers.all.mapNotNull { p ->
+            user?.extras?.get(p.id)?.let { p.id to Json.decodeFromString<User>(it) }
+        }.toMap()
+        for (p in providers.all) {
+            if (user == null || next[p.id] != sessions[p.id]) {
+                (p.client as LoginClient).setLoginUser(next[p.id])
+            }
+        }
+        sessions = next
+    }
+
+    override suspend fun getCurrentUser(): User? = if (sessions.isEmpty()) null else
+        User("neptune_core_profile", "Neptune Core", subtitle = sessions.keys.joinToString())
+
     override suspend fun onInitialize() {
         providers.soundcloud.onInitialize()
     }
