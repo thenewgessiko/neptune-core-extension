@@ -41,11 +41,21 @@ jobs:
         run: |
           unzip -t neptune_core-*.eapk
           unzip -p neptune_core-*.eapk 'classes*.dex' | strings > symbols.txt
-          for entry in NeptuneCore SpotifyExtension DeezerExtension YoutubeExtension SoundCloudExtension NeptuneExtension CombineExtension; do
+          for entry in NeptuneCore CoreAccounts SpotifyExtension DeezerExtension YoutubeExtension SoundCloudExtension NeptuneExtension CombineExtension; do
             grep -Fq "/$entry;" symbols.txt || exit 1
           done
+          for method in coreLoginApiVersion coreLoginProviders coreLoginConnectedProviders coreLoginClient coreLoginWithoutProvider coreLoginCancel coreLoginSetHostManaged; do
+            grep -Fq "$method" symbols.txt || exit 1
+          done
+          python3 - <<'PY'
+          from xml.etree import ElementTree as ET
+          report = ET.parse("work/combine/ext/build/test-results/test/TEST-dev.brahmkshatriya.echo.extension.CoreAccountsTest.xml").getroot()
+          assert int(report.attrib["tests"]) >= 5
+          assert all(int(report.attrib.get(k, 0)) == 0 for k in ("failures", "errors", "skipped"))
+          print("Core login unit tests passed:", report.attrib["tests"])
+          PY
       - uses: actions/upload-artifact@v4
         with:
-          name: neptune_core-v1.0.0-dev.2
+          name: neptune_core-v1.0.0-dev.3
           path: neptune_core-*.eapk
           if-no-files-found: error
