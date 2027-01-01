@@ -40,6 +40,14 @@ jobs:
       - name: Inspect Android package
         run: |
           unzip -t neptune_core-*.eapk
+          apk=neptune_core-v1.0.0.eapk
+          aapt=$(find "$ANDROID_HOME/build-tools" -type f -name aapt | sort -V | tail -n 1)
+          test -x "$aapt"
+          "$aapt" dump xmltree "$apk" AndroidManifest.xml > manifest.txt
+          grep -Fq "https://github.com/thenewgessiko/neptune-core-extension/blob/4c68ca2d960c3245071c630220e2d30c4663f257/neptune-core.png?raw=true" manifest.txt
+          unzip -Z1 "$apk" > entries.txt
+          grep -Eq "(^|/)neptune_core_logo[.]png$" entries.txt
+          echo "Neptune Core icon metadata and packaged PNG verified"
           unzip -p neptune_core-*.eapk 'classes*.dex' | strings > symbols.txt
           for entry in NeptuneCore CoreAccounts CoreDiagnostics CoreDefaults SpotifyExtension DeezerExtension YoutubeExtension SoundCloudExtension NeptuneExtension CombineExtension; do
             grep -Fq "/$entry;" symbols.txt || exit 1
