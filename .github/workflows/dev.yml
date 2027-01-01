@@ -25,8 +25,7 @@ jobs:
         id: providers
         with:
           path: provider-cache
-          key: core-clients-v2-${{ hashFiles('vendor/**') }}
-          restore-keys: core-clients-v1-
+          key: core-clients-diag4-${{ hashFiles('vendor/**') }}
       - uses: gradle/actions/setup-gradle@v4
         with:
           cache-read-only: false
@@ -36,15 +35,15 @@ jobs:
         if: always() && steps.providers.outputs.cache-hit != 'true' && hashFiles('provider-cache/*.jar') != ''
         with:
           path: provider-cache
-          key: core-clients-v2-${{ hashFiles('vendor/**') }}
+          key: core-clients-diag4-${{ hashFiles('vendor/**') }}
       - name: Inspect Android package
         run: |
           unzip -t neptune_core-*.eapk
           unzip -p neptune_core-*.eapk 'classes*.dex' | strings > symbols.txt
-          for entry in NeptuneCore CoreAccounts SpotifyExtension DeezerExtension YoutubeExtension SoundCloudExtension NeptuneExtension CombineExtension; do
+          for entry in NeptuneCore CoreAccounts CoreDiagnostics CoreDefaults SpotifyExtension DeezerExtension YoutubeExtension SoundCloudExtension NeptuneExtension CombineExtension; do
             grep -Fq "/$entry;" symbols.txt || exit 1
           done
-          for method in coreLoginApiVersion coreLoginProviders coreLoginConnectedProviders coreLoginClient coreLoginWithoutProvider coreLoginCancel coreLoginSetHostManaged; do
+          for method in coreLoginApiVersion coreLoginProviders coreLoginConnectedProviders coreLoginClient coreLoginWithoutProvider coreLoginCancel coreLoginSetHostManaged coreDiagnosticSnapshot; do
             grep -Fq "$method" symbols.txt || exit 1
           done
           python3 - <<'PY'
@@ -53,9 +52,14 @@ jobs:
           assert int(report.attrib["tests"]) >= 5
           assert all(int(report.attrib.get(k, 0)) == 0 for k in ("failures", "errors", "skipped"))
           print("Core login unit tests passed:", report.attrib["tests"])
+          diagnostic = ET.parse("work/combine/ext/build/test-results/test/TEST-dev.brahmkshatriya.echo.extension.CoreDiagnosticsTest.xml").getroot()
+          assert int(diagnostic.attrib["tests"]) >= 5
+          assert all(int(diagnostic.attrib.get(k, 0)) == 0 for k in ("failures", "errors", "skipped"))
+          print("Core diagnostic/default tests passed:", diagnostic.attrib["tests"])
           PY
       - uses: actions/upload-artifact@v4
         with:
-          name: neptune_core-v1.0.0-dev.3
+          name: neptune_core-v1.0.0-dev.4
           path: neptune_core-*.eapk
           if-no-files-found: error
+
