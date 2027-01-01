@@ -138,7 +138,7 @@ patch_provider('neptune', 'NeptuneExtension', '    private var preferences: Sett
     fun coreDiagnosticSnapshot(): String = synchronized(diagnosticLock) {
         buildString {
             appendLine("Neptune Diagnostic Report")
-            appendLine("Diagnostics schema: 1 (Core embedded)")
+            appendLine("Diagnostics schema: 1")
             appendLine("Session seconds: ${(System.nanoTime() - diagnosticStarted) / 1000000000}")
             appendLine("Active observations: $diagnosticActive; peak: $diagnosticPeak")
             for (stage in listOf("catalog", "audio")) {
@@ -161,7 +161,7 @@ patch_provider('neptune', 'NeptuneExtension', '    override suspend fun loadStre
     private suspend fun loadStreamableMediaInternal(streamable: Streamable): Streamable.Media {''')
 
 def build_provider(name):
-    cached = Path('provider-cache')/(name+'-'+PINS[name]+'-diag4.jar')
+    cached = Path('provider-cache')/(name+'-'+PINS[name]+('-diag5.jar' if name == 'neptune' else '-diag4.jar'))
     if cached.is_file():
         shutil.copyfile(cached, libs/(name+'.jar'))
         return
@@ -230,7 +230,7 @@ shutil.copyfile(logo, icon)
 manifest = core/'app/src/main/AndroidManifest.xml'
 manifest.write_text(manifest.read_text().replace('@mipmap/echo_combine_logo', '@drawable/neptune_core_logo'))
 android_build = core/'app/build.gradle.kts'
-android_build.write_text(android_build.read_text().replace('val verCode = gitCount', 'val verCode = 4').replace('isMinifyEnabled = true', 'isMinifyEnabled = name != "debug"') + '''
+android_build.write_text(android_build.read_text().replace('val verCode = gitCount', 'val verCode = 5').replace('isMinifyEnabled = true', 'isMinifyEnabled = name != "debug"') + '''
 dependencies { implementation("com.google.re2j:re2j:1.7") }
 ''')
 wrapper = core/'app/src/main/java/dev/brahmkshatriya/echo/extension/ADCombineExtension.kt'
@@ -268,7 +268,7 @@ internal object CoreDiagnostics {
     fun sanitize(text: String): String = urls.replace(bearer.replace(credentials.replace(text, "[credential redacted]"), "[credential redacted]"), "[URL redacted]")
 
     fun report(core: String, snapshots: List<Pair<String, () -> String>>): String = buildString {
-        appendLine("Neptune Core Diagnostic Report v1.0.0-dev.4")
+        appendLine("Neptune Core Diagnostic Report v1.0.0")
         appendLine(sanitize(core.trim()))
         for ((name, snapshot) in snapshots) {
             appendLine()
@@ -654,7 +654,7 @@ class CoreDiagnosticsTest {
             "SoundCloud" to { "HTTP calls: 10" },
             "Neptune" to { "audio requests: 11\nhttps://example.test/secret?token=hidden" }
         ))
-        assertTrue(report.startsWith("Neptune Core Diagnostic Report v1.0.0-dev.4"))
+        assertTrue(report.startsWith("Neptune Core Diagnostic Report v1.0.0"))
         for (name in listOf("Spotify", "Deezer", "YouTube Music", "SoundCloud", "Neptune")) assertTrue(report.contains("=== $name ==="))
         for (metric in listOf("Active requests: 2", "Successful requests: 7", "HTTP calls: 8", "Stream resolution requests: 9", "HTTP calls: 10", "audio requests: 11")) assertTrue(report.contains(metric))
         for (secret in listOf("fake-secret", "private-value", "example.test", "hidden")) assertFalse(report.contains(secret))
@@ -676,11 +676,11 @@ with (core/'gradle.properties').open('a') as f:
 extId=neptune_core
 extClass=ADNeptuneCore
 extName=Neptune Core
-extVersionName=v1.0.0-dev.4
-extIconUrl=https://raw.githubusercontent.com/thenewgessiko/neptune-core-extension/dev/neptune-core.png
+extVersionName=v1.0.0
+extIconUrl=https://raw.githubusercontent.com/thenewgessiko/neptune-core-extension/main/neptune-core.png
 extDescription=Spotify metadata with Deezer, YouTube Music, SoundCloud and Neptune audio
 extRepoUrl=https://github.com/thenewgessiko/neptune-core-extension
-extUpdateUrl=
+extUpdateUrl=https://api.github.com/repos/thenewgessiko/neptune-core-extension/releases
 ''')
 sp.run(['bash','gradlew',':ext:test',':app:assembleDebug','--no-daemon','--console=plain'],cwd=core,check=True)
-shutil.copyfile(core/'app/build/outputs/apk/debug/app-debug.apk','neptune_core-v1.0.0-dev.4.eapk')
+shutil.copyfile(core/'app/build/outputs/apk/debug/app-debug.apk','neptune_core-v1.0.0.eapk')
