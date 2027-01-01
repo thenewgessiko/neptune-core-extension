@@ -108,6 +108,10 @@ replace('val extIds = extensions.map','val extIds = extensions.take(1).map')
 replace('val extNames = extensions.map','val extNames = extensions.take(1).map')
 replace('return getSelectedExtension(KEY_METADATA_EXT)','return providers.all.first()')
 main.write_text(s)
+wrapper = core/'app/src/main/java/dev/brahmkshatriya/echo/extension/ADCombineExtension.kt'
+entry = 'class ADCombineExtension : CombineExtension()'
+if entry not in wrapper.read_text(): raise ValueError('Android entry changed')
+wrapper.write_text(wrapper.read_text().replace(entry, 'class ADNeptuneCore : NeptuneCore()'))
 (src/'NeptuneCore.kt').write_text('''package dev.brahmkshatriya.echo.extension
 
 import dev.brahmkshatriya.echo.common.clients.ExtensionClient
@@ -159,7 +163,7 @@ internal class CoreProviders {
     }
 }
 
-class NeptuneCore : CombineExtension(), LoginClient.WebView, LoginClient.CustomInput {
+open class NeptuneCore : CombineExtension(), LoginClient.WebView, LoginClient.CustomInput {
     private lateinit var preferences: Settings
     @Volatile private var sessions = emptyMap<String, User>()
     private val target get() = providers.all.firstOrNull {
@@ -231,7 +235,7 @@ class NeptuneCore : CombineExtension(), LoginClient.WebView, LoginClient.CustomI
 with (core/'gradle.properties').open('a') as f:
     f.write('''
 extId=neptune_core
-extClass=NeptuneCore
+extClass=ADNeptuneCore
 extName=Neptune Core
 extVersionName=v1.0.0-dev.1
 extDescription=Spotify metadata with Deezer, YouTube Music and SoundCloud audio
