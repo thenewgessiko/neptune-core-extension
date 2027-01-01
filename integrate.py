@@ -54,6 +54,8 @@ notice.parent.mkdir(parents=True, exist_ok=True)
 shutil.copyfile(vendor/notice.name, notice)
 
 core = ROOT / 'combine'
+catalog = core/'gradle/libs.versions.toml'
+catalog.write_text(catalog.read_text().replace('kotlin = "2.2.10"','kotlin = "2.4.10"'))
 libs = core / 'ext/libs'
 libs.mkdir(exist_ok=True)
 def build_provider(name):
