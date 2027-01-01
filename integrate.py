@@ -8,14 +8,16 @@ PINS = {
     "spotify": "edd3d2f7a9ff4b9cf9bef8773e5960ab5125ed13",
     "deezer": "1f30a516f7ce294dfd6272653cab4b064a77d3e1",
     "ytmusic": "e58924e21829d62aaec6ee79a3327bd5964b416b",
-    "soundcloud": "26d64f03eb6b286943d7603ea8531f2d97ea3af5"
+    "soundcloud": "26d64f03eb6b286943d7603ea8531f2d97ea3af5",
+    "neptune": "7e48a3a1659a87b26fc55ce064b772773271e68f"
 }
 ROOT = Path('work').resolve()
 ROOT.mkdir(exist_ok=False)
 for name, revision in PINS.items():
     folder = ROOT / name
     sp.run(['git', 'init', '-q', str(folder)], check=True)
-    remote = f'https://github.com/thenewgessiko/echo-{name}-extension.git'
+    remote = ('https://github.com/thenewgessiko/neptune-echo-extension.git'
+              if name == 'neptune' else f'https://github.com/thenewgessiko/echo-{name}-extension.git')
     sp.run(['git', 'fetch', '--depth=1', remote, revision], cwd=folder, check=True)
     sp.run(['git', 'checkout', '--detach', revision], cwd=folder, check=True)
 
@@ -99,7 +101,7 @@ s = s[:s.index('    // --- MusicExtensionsProvider ---')] + '''    internal val 
     private fun awaitExtensions() = providers.all
 
 ''' + s[s.index('    private suspend fun getMetadataExtension'):]
-replace('this.settings = settings','this.settings = settings\n        providers.configure(settings)\n        if (settings.getString("core_defaults") == null) {\n            settings.putString(KEY_STREAM_EXT, "deezer")\n            settings.putString(KEY_STREAM_EXT + "_1", "Youtube_music")\n            settings.putString(KEY_STREAM_EXT + "_2", "soundcloud")\n            settings.putString("core_defaults", "1")\n        }')
+replace('this.settings = settings','this.settings = settings\n        providers.configure(settings)\n        if (settings.getString("core_defaults") == null) {\n            settings.putString(KEY_STREAM_EXT, "deezer")\n            settings.putString(KEY_STREAM_EXT + "_1", "Youtube_music")\n            settings.putString(KEY_STREAM_EXT + "_2", "soundcloud")\n            settings.putString(KEY_STREAM_EXT + "_3", "neptune")\n            settings.putString("core_defaults", "2")\n        } else if (settings.getString("core_defaults") == "1") {\n            if (settings.getString(KEY_STREAM_EXT) == "deezer" &&\n                settings.getString(KEY_STREAM_EXT + "_1") == "Youtube_music" &&\n                settings.getString(KEY_STREAM_EXT + "_2") == "soundcloud" &&\n                settings.getString(KEY_STREAM_EXT + "_3") == null) {\n                settings.putString(KEY_STREAM_EXT + "_3", "neptune")\n            }\n            settings.putString("core_defaults", "2")\n        }')
 replace('instance.value().getOrThrow() as T','client as T')
 replace('instance.value().getOrNull() as? T','client as? T')
 replace('"echo_combine"','"neptune_core"')
@@ -108,8 +110,17 @@ replace('val extIds = extensions.map','val extIds = extensions.take(1).map')
 replace('val extNames = extensions.map','val extNames = extensions.take(1).map')
 replace('return getSelectedExtension(KEY_METADATA_EXT)','return providers.all.first()')
 main.write_text(s)
+# Preserve the original approved logo, without resampling or changing its colors.
+logo = Path(__file__).resolve().parent / 'neptune-core.png'
+if sha256(logo.read_bytes()).hexdigest() != 'ac6dd25c4d0d9f46ae4f5b72f7782b4d7f146644242dacb26d0280d0a770a9e9':
+    raise ValueError('Neptune Core logo checksum mismatch')
+icon = core/'app/src/main/res/drawable-nodpi/neptune_core_logo.png'
+icon.parent.mkdir(parents=True, exist_ok=True)
+shutil.copyfile(logo, icon)
+manifest = core/'app/src/main/AndroidManifest.xml'
+manifest.write_text(manifest.read_text().replace('@mipmap/echo_combine_logo', '@drawable/neptune_core_logo'))
 android_build = core/'app/build.gradle.kts'
-android_build.write_text(android_build.read_text().replace('isMinifyEnabled = true', 'isMinifyEnabled = name != "debug"') + '''
+android_build.write_text(android_build.read_text().replace('val verCode = gitCount', 'val verCode = 2').replace('isMinifyEnabled = true', 'isMinifyEnabled = name != "debug"') + '''
 dependencies { implementation("com.google.re2j:re2j:1.7") }
 ''')
 wrapper = core/'app/src/main/java/dev/brahmkshatriya/echo/extension/ADCombineExtension.kt'
@@ -127,6 +138,8 @@ import dev.brahmkshatriya.echo.common.helpers.WebViewRequest
 import dev.brahmkshatriya.echo.common.models.NetworkRequest
 import dev.brahmkshatriya.echo.common.settings.Setting
 import dev.brahmkshatriya.echo.common.settings.SettingList
+import dev.brahmkshatriya.echo.common.settings.SettingCategory
+import dev.brahmkshatriya.echo.common.settings.SettingSwitch
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.decodeFromString
@@ -139,12 +152,15 @@ internal class CoreProviders {
     val deezer = DeezerExtension()
     val youtube = YoutubeExtension()
     val soundcloud = SoundCloudExtension()
+    val neptune = NeptuneExtension()
     val all = listOf(
         LocalMusic("spotify", "Spotify", spotify),
         LocalMusic("deezer", "Deezer", deezer),
         LocalMusic("Youtube_music", "YouTube Music", youtube),
-        LocalMusic("soundcloud", "SoundCloud", soundcloud)
+        LocalMusic("soundcloud", "SoundCloud", soundcloud),
+        LocalMusic("neptune", "Neptune", neptune)
     )
+    val loginProviders = all.filter { it.client is LoginClient }
 
     fun configure(settings: Settings) {
         all.forEach { provider ->
@@ -170,9 +186,9 @@ internal class CoreProviders {
 open class NeptuneCore : CombineExtension(), LoginClient.WebView, LoginClient.CustomInput {
     private lateinit var preferences: Settings
     @Volatile private var sessions = emptyMap<String, User>()
-    private val target get() = providers.all.firstOrNull {
+    private val target get() = providers.loginProviders.firstOrNull {
         it.id == preferences.getString("core_login_provider")
-    } ?: providers.all.first()
+    } ?: providers.loginProviders.first()
 
     override fun setSettings(settings: Settings) {
         preferences = settings
@@ -182,8 +198,12 @@ open class NeptuneCore : CombineExtension(), LoginClient.WebView, LoginClient.Cu
     override suspend fun getSettingItems(): List<Setting> = listOf(
         SettingList("Login provider", "core_login_provider",
             "Select a service, then use Add account. Connected: " +
-                providers.all.filter { it.id in sessions }.joinToString { it.name }.ifEmpty { "—" },
-            providers.all.map { it.name }, providers.all.map { it.id }, 0)
+                providers.loginProviders.filter { it.id in sessions }.joinToString { it.name }.ifEmpty { "—" },
+            providers.loginProviders.map { it.name }, providers.loginProviders.map { it.id }, 0),
+        SettingCategory("Neptune catalog", "core_neptune_catalog", listOf(
+            SettingSwitch("Enable Upcoming Releases / Spoilers", "neptune.neptune.show_previews",
+                "Show and play upcoming releases and spoilers from Neptune", false)
+        ))
     ) + super.getSettingItems()
 
     // Only the host account store receives the private session payload.
@@ -217,10 +237,10 @@ open class NeptuneCore : CombineExtension(), LoginClient.WebView, LoginClient.Cu
     }
 
     @Synchronized override fun setLoginUser(user: User?) {
-        val next = providers.all.mapNotNull { p ->
+        val next = providers.loginProviders.mapNotNull { p ->
             user?.extras?.get(p.id)?.let { p.id to Json.decodeFromString<User>(it) }
         }.toMap()
-        for (p in providers.all) {
+        for (p in providers.loginProviders) {
             if (user == null || next[p.id] != sessions[p.id]) {
                 (p.client as LoginClient).setLoginUser(next[p.id])
             }
@@ -233,6 +253,7 @@ open class NeptuneCore : CombineExtension(), LoginClient.WebView, LoginClient.Cu
 
     override suspend fun onInitialize() {
         providers.soundcloud.onInitialize()
+        providers.neptune.onInitialize()
     }
 }
 ''')
@@ -241,10 +262,11 @@ with (core/'gradle.properties').open('a') as f:
 extId=neptune_core
 extClass=ADNeptuneCore
 extName=Neptune Core
-extVersionName=v1.0.0-dev.1
-extDescription=Spotify metadata with Deezer, YouTube Music and SoundCloud audio
+extVersionName=v1.0.0-dev.2
+extIconUrl=https://raw.githubusercontent.com/thenewgessiko/neptune-core-extension/dev/neptune-core.png
+extDescription=Spotify metadata with Deezer, YouTube Music, SoundCloud and Neptune audio
 extRepoUrl=https://github.com/thenewgessiko/neptune-core-extension
 extUpdateUrl=
 ''')
 sp.run(['bash','gradlew',':app:assembleDebug','--no-daemon','--console=plain'],cwd=core,check=True)
-shutil.copyfile(core/'app/build/outputs/apk/debug/app-debug.apk','neptune_core-v1.0.0-dev.1.eapk')
+shutil.copyfile(core/'app/build/outputs/apk/debug/app-debug.apk','neptune_core-v1.0.0-dev.2.eapk')
