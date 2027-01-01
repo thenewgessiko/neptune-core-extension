@@ -25,7 +25,8 @@ jobs:
         id: providers
         with:
           path: provider-cache
-          key: core-clients-v1-${{ hashFiles('vendor/**') }}
+          key: core-clients-v2-${{ hashFiles('vendor/**') }}
+          restore-keys: core-clients-v1-
       - uses: gradle/actions/setup-gradle@v4
         with:
           cache-read-only: false
@@ -35,16 +36,16 @@ jobs:
         if: always() && steps.providers.outputs.cache-hit != 'true' && hashFiles('provider-cache/*.jar') != ''
         with:
           path: provider-cache
-          key: core-clients-v1-${{ hashFiles('vendor/**') }}
+          key: core-clients-v2-${{ hashFiles('vendor/**') }}
       - name: Inspect Android package
         run: |
           unzip -t neptune_core-*.eapk
           unzip -p neptune_core-*.eapk 'classes*.dex' | strings > symbols.txt
-          for entry in NeptuneCore SpotifyExtension DeezerExtension YoutubeExtension SoundCloudExtension CombineExtension; do
+          for entry in NeptuneCore SpotifyExtension DeezerExtension YoutubeExtension SoundCloudExtension NeptuneExtension CombineExtension; do
             grep -Fq "/$entry;" symbols.txt || exit 1
           done
       - uses: actions/upload-artifact@v4
         with:
-          name: neptune_core-v1.0.0-dev.1
+          name: neptune_core-v1.0.0-dev.2
           path: neptune_core-*.eapk
           if-no-files-found: error
