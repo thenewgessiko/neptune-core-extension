@@ -21,16 +21,21 @@ jobs:
           java-version: |
             17
             21
-      - name: Check YouTube Music repository availability
-        run: |
-          curl --fail --silent --show-error --location --retry 3 --retry-delay 5 --max-time 25 --proto '=https' \
-            https://maven.toastbits.dev/dev/toastbits/ytm-kt/0.4.3/ytm-kt-0.4.3.pom -o "$RUNNER_TEMP/ytm.pom"
-          grep -q '<project' "$RUNNER_TEMP/ytm.pom"
+      - uses: actions/cache/restore@v4
+        id: providers
+        with:
+          path: provider-cache
+          key: core-clients-v1-${{ hashFiles('vendor/**') }}
       - uses: gradle/actions/setup-gradle@v4
         with:
           cache-read-only: false
       - name: Compile embedded clients and assemble Neptune Core
         run: python3 -u integrate.py
+      - uses: actions/cache/save@v4
+        if: always() && steps.providers.outputs.cache-hit != 'true' && hashFiles('provider-cache/*.jar') != ''
+        with:
+          path: provider-cache
+          key: core-clients-v1-${{ hashFiles('vendor/**') }}
       - name: Inspect Android package
         run: |
           unzip -t neptune_core-*.eapk
