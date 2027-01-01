@@ -1,0 +1,75 @@
+name: Neptune Core build
+on:
+  push:
+    branches: [main, dev]
+permissions:
+  contents: read
+concurrency:
+  group: neptune-core-${{ github.ref_name }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: |
+            17
+            21
+      - uses: actions/cache/restore@v4
+        id: providers
+        with:
+          path: provider-cache
+          key: core-clients-stable1-${{ hashFiles('vendor/**') }}
+          restore-keys: core-clients-diag4-
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: false
+      - name: Compile embedded clients and assemble Neptune Core
+        run: python3 -u integrate.py
+      - uses: actions/cache/save@v4
+        if: always() && steps.providers.outputs.cache-hit != 'true' && hashFiles('provider-cache/*.jar') != ''
+        with:
+          path: provider-cache
+          key: core-clients-stable1-${{ hashFiles('vendor/**') }}
+      - name: Inspect Android package
+        run: |
+          unzip -t neptune_core-*.eapk
+          apk=neptune_core-v1.0.0.eapk
+          aapt=$(find "$ANDROID_HOME/build-tools" -type f -name aapt | sort -V | tail -n 1)
+          test -x "$aapt"
+          "$aapt" dump xmltree "$apk" AndroidManifest.xml > manifest.txt
+          grep -Fq "https://github.com/thenewgessiko/neptune-core-extension/blob/4c68ca2d960c3245071c630220e2d30c4663f257/neptune-core.png?raw=true" manifest.txt
+          unzip -Z1 "$apk" > entries.txt
+          grep -Eq "(^|/)neptune_core_logo[.]png$" entries.txt
+          echo "Neptune Core icon metadata and packaged PNG verified"
+          unzip -p neptune_core-*.eapk 'classes*.dex' | strings > symbols.txt
+          for entry in NeptuneCore CoreAccounts CoreDiagnostics CoreDefaults SpotifyExtension DeezerExtension YoutubeExtension SoundCloudExtension NeptuneExtension CombineExtension; do
+            grep -Fq "/$entry;" symbols.txt || exit 1
+          done
+          for method in coreLoginApiVersion coreLoginProviders coreLoginConnectedProviders coreLoginClient coreLoginWithoutProvider coreLoginCancel coreLoginSetHostManaged coreDiagnosticSnapshot; do
+            grep -Fq "$method" symbols.txt || exit 1
+          done
+          grep -Fq "Neptune Core Diagnostic Report v1.0.0" symbols.txt
+          if grep -Fq "Diagnostics schema: 1 (Core embedded)" symbols.txt; then exit 1; fi
+          python3 - <<'PY'
+          from xml.etree import ElementTree as ET
+          report = ET.parse("work/combine/ext/build/test-results/test/TEST-dev.brahmkshatriya.echo.extension.CoreAccountsTest.xml").getroot()
+          assert int(report.attrib["tests"]) >= 5
+          assert all(int(report.attrib.get(k, 0)) == 0 for k in ("failures", "errors", "skipped"))
+          print("Core login unit tests passed:", report.attrib["tests"])
+          diagnostic = ET.parse("work/combine/ext/build/test-results/test/TEST-dev.brahmkshatriya.echo.extension.CoreDiagnosticsTest.xml").getroot()
+          assert int(diagnostic.attrib["tests"]) >= 5
+          assert all(int(diagnostic.attrib.get(k, 0)) == 0 for k in ("failures", "errors", "skipped"))
+          print("Core diagnostic/default tests passed:", diagnostic.attrib["tests"])
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: neptune_core-v1.0.0
+          path: neptune_core-*.eapk
+          if-no-files-found: error
