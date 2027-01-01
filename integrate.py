@@ -108,6 +108,10 @@ replace('val extIds = extensions.map','val extIds = extensions.take(1).map')
 replace('val extNames = extensions.map','val extNames = extensions.take(1).map')
 replace('return getSelectedExtension(KEY_METADATA_EXT)','return providers.all.first()')
 main.write_text(s)
+android_build = core/'app/build.gradle.kts'
+android_build.write_text(android_build.read_text().replace('isMinifyEnabled = true', 'isMinifyEnabled = name != "debug"') + '''
+dependencies { implementation("com.google.re2j:re2j:1.7") }
+''')
 wrapper = core/'app/src/main/java/dev/brahmkshatriya/echo/extension/ADCombineExtension.kt'
 entry = 'class ADCombineExtension : CombineExtension()'
 if entry not in wrapper.read_text(): raise ValueError('Android entry changed')
