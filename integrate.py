@@ -60,8 +60,108 @@ catalog = core/'gradle/libs.versions.toml'
 catalog.write_text(catalog.read_text().replace('kotlin = "2.2.10"','kotlin = "2.4.10"'))
 libs = core / 'ext/libs'
 libs.mkdir(exist_ok=True)
+# Add snapshot-only bridges in the disposable provider checkouts. Native collectors keep
+# their original reports, counters, limits and request instrumentation.
+pkg = 'dev.brahmkshatriya.echo.extension'
+def patch_provider(name, klass, old, new):
+    path = ROOT/name/'ext/src/main/java'/pkg.replace('.', '/')/(klass+'.kt')
+    text = path.read_text()
+    if text.count(old) != 1:
+        raise ValueError('Unexpected '+name+' diagnostic bridge anchor: '+old)
+    path.write_text(text.replace(old, new, 1))
+
+patch_provider('spotify', 'SpotifyExtension', '    private fun freshDiagnosticReport()', '''    fun coreDiagnosticSnapshot(): String = freshDiagnosticReport()
+
+    private fun freshDiagnosticReport()''')
+patch_provider('deezer', 'DeezerExtension', '    private fun diagnosticReport()', '''    fun coreDiagnosticSnapshot(): String {
+        session.syncDiagnostics()
+        return diagnosticReport()
+    }
+
+    private fun diagnosticReport()''')
+patch_provider('ytmusic', 'YoutubeExtension', '    private suspend fun runDiagnosticAction(export: Boolean)', '''    fun coreDiagnosticSnapshot(): String {
+        syncDiagnostics()
+        return YouTubeDiagnostics.report(api.user_auth_state != null, diagnosticLocale(), warmupSnapshot(),
+            validationEnabled = settings.getBoolean("ytmusic_stream_validation") != false,
+            recoveryEnabled = settings.getBoolean("ytmusic_stream_recovery") != false,
+            audioPreference = AudioSourcePreference.from(settings.getBoolean(AudioSourcePreference.SINGLE_KEY),
+                settings.getString(AudioSourcePreference.ITAG_KEY)))
+    }
+
+    private suspend fun runDiagnosticAction(export: Boolean)''')
+patch_provider('soundcloud', 'SoundCloudExtension', '    private fun report() = diagnostics.report', '''    fun coreDiagnosticSnapshot(): String {
+        syncDiagnostics()
+        return report()
+    }
+
+    private fun report() = diagnostics.report''')
+# Neptune has no standalone collector at this revision. Instrument only existing calls.
+patch_provider('neptune', 'NeptuneExtension', '    private var preferences: Settings? = null', '''    private var preferences: Settings? = null
+    private val diagnosticStarted = System.nanoTime()
+    private val diagnosticLock = Any()
+    private val diagnosticCounts = linkedMapOf<String, Long>()
+    private val diagnosticEvents = ArrayDeque<String>()
+    private var diagnosticActive = 0
+    private var diagnosticPeak = 0
+
+    private fun diagnosticCount(key: String) {
+        diagnosticCounts[key] = (diagnosticCounts[key] ?: 0L) + 1L
+    }
+
+    private suspend fun <T> observeCoreDiagnostic(stage: String, block: suspend () -> T): T {
+        if (preferences?.getBoolean("core_neptune_diagnostics") != true) return block()
+        val started = System.nanoTime()
+        synchronized(diagnosticLock) {
+            diagnosticCount("$stage requests")
+            diagnosticActive++
+            diagnosticPeak = maxOf(diagnosticPeak, diagnosticActive)
+        }
+        var outcome = "success"
+        try {
+            return block()
+        } catch (e: CancellationException) {
+            outcome = "cancelled"
+            throw e
+        } catch (e: Exception) {
+            outcome = "errors"
+            throw e
+        } finally {
+            synchronized(diagnosticLock) {
+                diagnosticActive--
+                diagnosticCount("$stage $outcome")
+                if (diagnosticEvents.size >= 100) diagnosticEvents.removeFirst()
+                diagnosticEvents.addLast("$stage $outcome elapsedMs=${(System.nanoTime() - started) / 1000000}")
+            }
+        }
+    }
+
+    fun coreDiagnosticSnapshot(): String = synchronized(diagnosticLock) {
+        buildString {
+            appendLine("Neptune Diagnostic Report")
+            appendLine("Diagnostics schema: 1 (Core embedded)")
+            appendLine("Session seconds: ${(System.nanoTime() - diagnosticStarted) / 1000000000}")
+            appendLine("Active observations: $diagnosticActive; peak: $diagnosticPeak")
+            for (stage in listOf("catalog", "audio")) {
+                for (field in listOf("requests", "success", "errors", "cancelled")) {
+                    val key = "$stage $field"
+                    appendLine("$key: ${diagnosticCounts[key] ?: 0L}")
+                }
+            }
+            appendLine("Recent events (${diagnosticEvents.size}/100)")
+            diagnosticEvents.forEach { appendLine(it) }
+        }
+    }''')
+patch_provider('neptune', 'NeptuneExtension', '    private suspend fun catalog(category: String = "flac"): List<Track> {', '''    private suspend fun catalog(category: String = "flac"): List<Track> =
+        observeCoreDiagnostic("catalog") { catalogInternal(category) }
+
+    private suspend fun catalogInternal(category: String): List<Track> {''')
+patch_provider('neptune', 'NeptuneExtension', '    override suspend fun loadStreamableMedia(streamable: Streamable, isDownload: Boolean): Streamable.Media {', '''    override suspend fun loadStreamableMedia(streamable: Streamable, isDownload: Boolean): Streamable.Media =
+        observeCoreDiagnostic("audio") { loadStreamableMediaInternal(streamable) }
+
+    private suspend fun loadStreamableMediaInternal(streamable: Streamable): Streamable.Media {''')
+
 def build_provider(name):
-    cached = Path('provider-cache')/(name+'-'+PINS[name]+'.jar')
+    cached = Path('provider-cache')/(name+'-'+PINS[name]+'-diag4.jar')
     if cached.is_file():
         shutil.copyfile(cached, libs/(name+'.jar'))
         return
@@ -105,7 +205,7 @@ s = s[:s.index('    // --- MusicExtensionsProvider ---')] + '''    internal val 
     private fun awaitExtensions() = providers.all
 
 ''' + s[s.index('    private suspend fun getMetadataExtension'):]
-replace('this.settings = settings','this.settings = settings\n        providers.configure(settings)\n        if (settings.getString("core_defaults") == null) {\n            settings.putString(KEY_STREAM_EXT, "deezer")\n            settings.putString(KEY_STREAM_EXT + "_1", "Youtube_music")\n            settings.putString(KEY_STREAM_EXT + "_2", "soundcloud")\n            settings.putString(KEY_STREAM_EXT + "_3", "neptune")\n            settings.putString("core_defaults", "2")\n        } else if (settings.getString("core_defaults") == "1") {\n            if (settings.getString(KEY_STREAM_EXT) == "deezer" &&\n                settings.getString(KEY_STREAM_EXT + "_1") == "Youtube_music" &&\n                settings.getString(KEY_STREAM_EXT + "_2") == "soundcloud" &&\n                settings.getString(KEY_STREAM_EXT + "_3") == null) {\n                settings.putString(KEY_STREAM_EXT + "_3", "neptune")\n            }\n            settings.putString("core_defaults", "2")\n        }')
+replace('this.settings = settings','this.settings = settings\n        providers.configure(settings)\n        dev.brahmkshatriya.echo.extension.CoreDefaults.initialize(settings)')
 replace('instance.value().getOrThrow() as T','client as T')
 replace('instance.value().getOrNull() as? T','client as? T')
 replace('"echo_combine"','"neptune_core"')
@@ -113,6 +213,12 @@ replace('val streamExtensions = extensions','val streamExtensions = extensions.d
 replace('val extIds = extensions.map','val extIds = extensions.take(1).map')
 replace('val extNames = extensions.map','val extNames = extensions.take(1).map')
 replace('return getSelectedExtension(KEY_METADATA_EXT)','return providers.all.first()')
+replace('private fun freshDiagnosticReport(): String', 'protected open fun freshDiagnosticReport(): String')
+replace('Combine Diagnostic Report v1.0.9', 'Core Engine')
+replace('println("CombineDEV $event")', 'println("NeptuneCoreDEV $event")')
+replace('Combine diagnostics:', 'Neptune Core diagnostics:')
+replace('val event = "${System.currentTimeMillis()} $message"', 'val event = "${System.currentTimeMillis()} ${dev.brahmkshatriya.echo.extension.CoreDiagnostics.sanitize(message)}"')
+replace("val detail = cause.message?.replace(Regex(\"\\\\s+\"), \" \")?.take(160) ?: \"(no message)\"", "val detail = errorCategory(cause)")
 main.write_text(s)
 # Preserve the original approved logo, without resampling or changing its colors.
 logo = Path(__file__).resolve().parent / 'neptune-core.png'
@@ -124,13 +230,56 @@ shutil.copyfile(logo, icon)
 manifest = core/'app/src/main/AndroidManifest.xml'
 manifest.write_text(manifest.read_text().replace('@mipmap/echo_combine_logo', '@drawable/neptune_core_logo'))
 android_build = core/'app/build.gradle.kts'
-android_build.write_text(android_build.read_text().replace('val verCode = gitCount', 'val verCode = 3').replace('isMinifyEnabled = true', 'isMinifyEnabled = name != "debug"') + '''
+android_build.write_text(android_build.read_text().replace('val verCode = gitCount', 'val verCode = 4').replace('isMinifyEnabled = true', 'isMinifyEnabled = name != "debug"') + '''
 dependencies { implementation("com.google.re2j:re2j:1.7") }
 ''')
 wrapper = core/'app/src/main/java/dev/brahmkshatriya/echo/extension/ADCombineExtension.kt'
 entry = 'class ADCombineExtension : CombineExtension()'
 if entry not in wrapper.read_text(): raise ValueError('Android entry changed')
 wrapper.write_text(wrapper.read_text().replace(entry, 'class ADNeptuneCore : NeptuneCore()'))
+(src/'CoreDiagnostics.kt').write_text(r'''package dev.brahmkshatriya.echo.extension
+
+import dev.brahmkshatriya.echo.common.settings.Settings
+
+internal object CoreDefaults {
+    private const val metadataKey = "metadata_extension"
+    private const val streamKey = "stream_extension"
+    private const val marker = "core_defaults"
+    val defaultProviders = listOf("deezer", "Youtube_music", "soundcloud", "neptune")
+    fun initialize(settings: Settings) {
+        if (settings.getString(marker) != null) return
+        if (settings.getString(metadataKey) == null) settings.putString(metadataKey, "spotify")
+        val hasSelection = (0..9).any { index ->
+            val key = if (index == 0) streamKey else "${streamKey}_$index"
+            runCatching { settings.getString(key) }.getOrNull() != null
+        } || !runCatching { settings.getStringSet(streamKey) }.getOrNull().isNullOrEmpty()
+        if (!hasSelection) defaultProviders.forEachIndexed { index, id ->
+            settings.putString(if (index == 0) streamKey else "${streamKey}_$index", id)
+        }
+        // Priority Mode is intentionally not written: its original default is false.
+        settings.putString(marker, "2")
+    }
+}
+
+internal object CoreDiagnostics {
+    private val credentials = Regex("""(?i)\b(?:authorization|proxy-authorization|cookie|set-cookie|(?:access|refresh|client|oauth|auth)[_ -]?token|token|password|passwd|arl|sp_dc|sp_key|sid)\s*[:=]\s*[^\r\n]*""")
+    private val bearer = Regex("""(?i)\bBearer\s+[^\s,;]+""")
+    private val urls = Regex("""(?i)https?://[^\s<>"']+""")
+    fun sanitize(text: String): String = urls.replace(bearer.replace(credentials.replace(text, "[credential redacted]"), "[credential redacted]"), "[URL redacted]")
+
+    fun report(core: String, snapshots: List<Pair<String, () -> String>>): String = buildString {
+        appendLine("Neptune Core Diagnostic Report v1.0.0-dev.4")
+        appendLine(sanitize(core.trim()))
+        for ((name, snapshot) in snapshots) {
+            appendLine()
+            appendLine("=== $name ===")
+            // One unavailable provider must never prevent access to the other reports.
+            val report = try { snapshot() } catch (_: Exception) { "Diagnostic snapshot unavailable" }
+            appendLine(sanitize(report.ifBlank { "No diagnostic data available" }.trim()))
+        }
+    }.trimEnd()
+}
+''')
 (src/'NeptuneCore.kt').write_text('''package dev.brahmkshatriya.echo.extension
 
 import dev.brahmkshatriya.echo.common.clients.ExtensionClient
@@ -165,6 +314,13 @@ internal class CoreProviders {
         LocalMusic("neptune", "Neptune", neptune)
     )
     val loginProviders = all.filter { it.client is LoginClient }
+    fun diagnosticReport(core: String): String = CoreDiagnostics.report(core, listOf(
+        "Spotify" to { spotify.coreDiagnosticSnapshot() },
+        "Deezer" to { deezer.coreDiagnosticSnapshot() },
+        "YouTube Music" to { youtube.coreDiagnosticSnapshot() },
+        "SoundCloud" to { soundcloud.coreDiagnosticSnapshot() },
+        "Neptune" to { neptune.coreDiagnosticSnapshot() }
+    ))
 
     fun configure(settings: Settings) {
         all.forEach { provider ->
@@ -182,7 +338,18 @@ internal class CoreProviders {
         override fun putStringSet(key: String, value: Set<String>?) = base.putStringSet(scope(key), value)
         override fun getInt(key: String) = base.getInt(scope(key))
         override fun putInt(key: String, value: Int?) = base.putInt(scope(key), value)
-        override fun getBoolean(key: String) = base.getBoolean(scope(key))
+        override fun getBoolean(key: String): Boolean? {
+            val diagnosticsKey = when (id) {
+                "spotify" -> "spotify_diagnostics"
+                "deezer" -> "deezer_diagnostics"
+                "Youtube_music" -> "ytmusic_diagnostics"
+                "soundcloud" -> "soundcloud_diagnostics"
+                "neptune" -> "core_neptune_diagnostics"
+                else -> null
+            }
+            return if (key == diagnosticsKey) base.getBoolean("combine_diagnostics") == true
+                else base.getBoolean(scope(key))
+        }
         override fun putBoolean(key: String, value: Boolean?) = base.putBoolean(scope(key), value)
     }
 }
@@ -239,6 +406,8 @@ open class NeptuneCore : CombineExtension(), LoginClient.WebView, LoginClient.Cu
         preferences = settings
         super.setSettings(settings)
     }
+
+    override fun freshDiagnosticReport(): String = providers.diagnosticReport(super.freshDiagnosticReport())
 
     override suspend fun getSettingItems(): List<Setting> {
         val legacy: List<Setting> = if (hostManagedLogin) emptyList() else listOf(
@@ -427,16 +596,91 @@ class CoreAccountsTest {
     }
 }
 ''')
+diagnostic_test = core_test.with_name('CoreDiagnosticsTest.kt')
+diagnostic_test.write_text(r'''package dev.brahmkshatriya.echo.extension
+
+import dev.brahmkshatriya.echo.common.settings.Settings
+import org.junit.Assert.*
+import org.junit.Test
+
+class CoreDiagnosticsTest {
+    private class MemorySettings : Settings {
+        private val data = mutableMapOf<String, Any?>()
+        override fun getString(key: String) = data[key] as? String
+        override fun putString(key: String, value: String?) { data[key] = value }
+        @Suppress("UNCHECKED_CAST")
+        override fun getStringSet(key: String) = data[key] as? Set<String>
+        override fun putStringSet(key: String, value: Set<String>?) { data[key] = value }
+        override fun getInt(key: String) = data[key] as? Int
+        override fun putInt(key: String, value: Int?) { data[key] = value }
+        override fun getBoolean(key: String) = data[key] as? Boolean
+        override fun putBoolean(key: String, value: Boolean?) { data[key] = value }
+    }
+
+    @Test fun freshInstallationUsesApprovedProviderOrderWithoutEnablingPriority() {
+        val settings = MemorySettings()
+        CoreDefaults.initialize(settings)
+        assertEquals("spotify", settings.getString("metadata_extension"))
+        assertEquals(listOf("deezer", "Youtube_music", "soundcloud", "neptune"),
+            listOf("stream_extension", "stream_extension_1", "stream_extension_2", "stream_extension_3").map { settings.getString(it) })
+        assertNotEquals(true, settings.getBoolean("first_available"))
+    }
+
+    @Test fun subsequentInitializationPreservesUserOrderAndPriority() {
+        val settings = MemorySettings()
+        CoreDefaults.initialize(settings)
+        settings.putString("stream_extension", "soundcloud")
+        settings.putString("stream_extension_1", "none")
+        settings.putBoolean("first_available", true)
+        CoreDefaults.initialize(settings)
+        assertEquals("soundcloud", settings.getString("stream_extension"))
+        assertEquals("none", settings.getString("stream_extension_1"))
+        assertEquals(true, settings.getBoolean("first_available"))
+    }
+
+    @Test fun preexistingChoiceWithoutMarkerIsPreserved() {
+        val settings = MemorySettings()
+        settings.putString("stream_extension", "none")
+        CoreDefaults.initialize(settings)
+        assertEquals("none", settings.getString("stream_extension"))
+        assertNull(settings.getString("stream_extension_1"))
+    }
+
+    @Test fun unifiedReportRetainsProviderFieldsAndRedactsSecrets() {
+        val report = CoreDiagnostics.report("Core Engine\nActive requests: 2", listOf(
+            "Spotify" to { "Spotify Diagnostic Report\nSuccessful requests: 7\nAuthorization: Bearer fake-secret" },
+            "Deezer" to { "HTTP calls: 8\nCookie: sp_dc=private-value" },
+            "YouTube Music" to { "Stream resolution requests: 9" },
+            "SoundCloud" to { "HTTP calls: 10" },
+            "Neptune" to { "audio requests: 11\nhttps://example.test/secret?token=hidden" }
+        ))
+        assertTrue(report.startsWith("Neptune Core Diagnostic Report v1.0.0-dev.4"))
+        for (name in listOf("Spotify", "Deezer", "YouTube Music", "SoundCloud", "Neptune")) assertTrue(report.contains("=== $name ==="))
+        for (metric in listOf("Active requests: 2", "Successful requests: 7", "HTTP calls: 8", "Stream resolution requests: 9", "HTTP calls: 10", "audio requests: 11")) assertTrue(report.contains(metric))
+        for (secret in listOf("fake-secret", "private-value", "example.test", "hidden")) assertFalse(report.contains(secret))
+    }
+
+    @Test fun unavailableProviderCannotBreakUnifiedReport() {
+        val report = CoreDiagnostics.report("Core Engine", listOf(
+            "Spotify" to { error("private exception text") },
+            "Deezer" to { "HTTP calls: 1" }
+        ))
+        assertTrue(report.contains("Diagnostic snapshot unavailable"))
+        assertTrue(report.contains("HTTP calls: 1"))
+        assertFalse(report.contains("private exception text"))
+    }
+}
+''')
 with (core/'gradle.properties').open('a') as f:
     f.write('''
 extId=neptune_core
 extClass=ADNeptuneCore
 extName=Neptune Core
-extVersionName=v1.0.0-dev.3
+extVersionName=v1.0.0-dev.4
 extIconUrl=https://raw.githubusercontent.com/thenewgessiko/neptune-core-extension/dev/neptune-core.png
 extDescription=Spotify metadata with Deezer, YouTube Music, SoundCloud and Neptune audio
 extRepoUrl=https://github.com/thenewgessiko/neptune-core-extension
 extUpdateUrl=
 ''')
 sp.run(['bash','gradlew',':ext:test',':app:assembleDebug','--no-daemon','--console=plain'],cwd=core,check=True)
-shutil.copyfile(core/'app/build/outputs/apk/debug/app-debug.apk','neptune_core-v1.0.0-dev.3.eapk')
+shutil.copyfile(core/'app/build/outputs/apk/debug/app-debug.apk','neptune_core-v1.0.0-dev.4.eapk')
