@@ -19,13 +19,53 @@ for name, revision in PINS.items():
     sp.run(['git', 'fetch', '--depth=1', remote, revision], cwd=folder, check=True)
     sp.run(['git', 'checkout', '--detach', revision], cwd=folder, check=True)
 
+# Restrict dev.toastbits to the verified offline repository.
+from hashlib import sha256
+from zipfile import ZipFile
+vendor = Path(__file__).resolve().parent / 'vendor'
+checks = {
+    'ytm-kt-0.4.3.module':'5a24b8addae934a2f901e597b95dc51341c3dceb3390b8fc4192b04585a81bc5',
+    'ytm-kt-0.4.3.pom':'61e0c583f8061254280bd0b47f147e598c640d30aa4c9c039231b71324087278',
+    'ytm-kt-jvm-0.4.3.pom':'b1851a789b492d11b6ac57feb45325d88ad6a5d7254c8d1053322294a4d832a4',
+    'ytm-kt-jvm-0.4.3.module':'f6e1657dfa611b1f6ea78bc09b5063d39b815d9a84c9b8686ef43d03a566e79f',
+    'ytm-kt-jvm-0.4.3.jar':'1e76e7eca5d57bbb4784874d71fd686d4ad61a0568d2e36df6756f9255ad1694',
+}
+local = ROOT / 'ytmusic/offline'
+with ZipFile(vendor/'7a778e63-3c9a-4b3c-b1da-8cd3217eca69') as archive:
+    for filename, digest in checks.items():
+        module = filename.split('-0.4.3')[0]
+        relative = f'dev/toastbits/{module}/0.4.3/{filename}'
+        data = archive.read(relative)
+        if sha256(data).hexdigest() != digest:
+            raise ValueError('Checksum mismatch: '+filename)
+        dest = local / relative
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(data)
+        print('Verified', filename)
+settings = ROOT/'ytmusic/settings.gradle.kts'
+old = 'maven { url = uri("https://maven.toastbits.dev") }'
+if old not in settings.read_text(): raise ValueError('YTM settings changed')
+settings.write_text(settings.read_text().replace(old, '''exclusiveContent {
+            forRepository { maven { url = uri("offline") } }
+            filter { includeGroup("dev.toastbits") }
+        }'''))
+notice = ROOT/'combine/app/src/main/assets/LICENSE-ytm-kt.txt'
+notice.parent.mkdir(parents=True, exist_ok=True)
+shutil.copyfile(vendor/notice.name, notice)
+
 core = ROOT / 'combine'
 libs = core / 'ext/libs'
 libs.mkdir(exist_ok=True)
 def build_provider(name):
+    cached = Path('provider-cache')/(name+'-'+PINS[name]+'.jar')
+    if cached.is_file():
+        shutil.copyfile(cached, libs/(name+'.jar'))
+        return
     folder = ROOT / name
     sp.run(['bash','gradlew',':ext:shadowJar','--max-workers=2','--no-daemon','--console=plain'],cwd=folder,check=True)
     jar, = (folder / 'ext/build/libs').glob('*-all.jar')
+    cached.parent.mkdir(exist_ok=True)
+    shutil.copyfile(jar,cached)
     shutil.copyfile(jar, libs / (name+'.jar'))
 
 from concurrent.futures import ThreadPoolExecutor
