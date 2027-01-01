@@ -79,6 +79,10 @@ with ThreadPoolExecutor(max_workers=2) as pool:
 with (core / 'ext/build.gradle.kts').open('a') as f:
     f.write('''
 dependencies { implementation(fileTree("libs") { include("*.jar") }) }
+// Standalone Combine tests target its MusicExtensionsProvider, which is not used by Core.
+// Run Core-specific unit tests from an isolated source set in this generated project.
+kotlin.sourceSets.named("test") { kotlin.setSrcDirs(listOf("src/coreTest/kotlin")) }
+sourceSets.named("test") { java.setSrcDirs(emptyList<String>()) }
 ''')
 
 pkg = 'dev.brahmkshatriya.echo.extension'
@@ -120,7 +124,7 @@ shutil.copyfile(logo, icon)
 manifest = core/'app/src/main/AndroidManifest.xml'
 manifest.write_text(manifest.read_text().replace('@mipmap/echo_combine_logo', '@drawable/neptune_core_logo'))
 android_build = core/'app/build.gradle.kts'
-android_build.write_text(android_build.read_text().replace('val verCode = gitCount', 'val verCode = 2').replace('isMinifyEnabled = true', 'isMinifyEnabled = name != "debug"') + '''
+android_build.write_text(android_build.read_text().replace('val verCode = gitCount', 'val verCode = 3').replace('isMinifyEnabled = true', 'isMinifyEnabled = name != "debug"') + '''
 dependencies { implementation("com.google.re2j:re2j:1.7") }
 ''')
 wrapper = core/'app/src/main/java/dev/brahmkshatriya/echo/extension/ADCombineExtension.kt'
@@ -183,11 +187,52 @@ internal class CoreProviders {
     }
 }
 
+// The state contains only committed accounts. Candidate login/logout results do not mutate it.
+internal class CoreAccounts(private val names: Map<String, String>) {
+    @Volatile private var current = emptyMap<String, User>()
+
+    fun snapshot(): Map<String, User> = current
+    fun connected(): Set<String> = current.keys.toSet()
+    fun apply(next: Map<String, User>) { current = next.toMap() }
+
+    fun decode(profile: User?): Map<String, User> {
+        if (profile == null) return emptyMap()
+        require(profile.id == "neptune_core_profile") { "Invalid Neptune Core account" }
+        return names.keys.mapNotNull { id ->
+            val encoded = profile.extras[id] ?: return@mapNotNull null
+            val user = try { Json.decodeFromString<User>(encoded) }
+            catch (_: Exception) { throw IllegalArgumentException("Invalid stored session for $id") }
+            id to user
+        }.toMap()
+    }
+
+    private fun profile(users: Map<String, User>, privatePayload: Boolean): User? {
+        if (users.isEmpty()) return null
+        return User("neptune_core_profile", "Neptune Core",
+            subtitle = names.keys.filter { it in users }.joinToString { names.getValue(it) },
+            extras = if (privatePayload) users.mapValues { Json.encodeToString(it.value) } else emptyMap())
+    }
+
+    fun merged(id: String, users: List<User>?): List<User>? {
+        require(id in names) { "Unknown login provider" }
+        val before = current
+        return users?.map { requireNotNull(profile(before + (id to it), true)) }
+    }
+
+    fun without(id: String): User? {
+        require(id in names) { "Unknown login provider" }
+        return profile(current - id, true)
+    }
+
+    fun publicProfile(): User? = profile(current, false)
+}
+
 open class NeptuneCore : CombineExtension(), LoginClient.WebView, LoginClient.CustomInput {
     private lateinit var preferences: Settings
-    @Volatile private var sessions = emptyMap<String, User>()
+    private val accounts = CoreAccounts(providers.loginProviders.associate { it.id to it.name })
+    @Volatile private var hostManagedLogin = false
     private val target get() = providers.loginProviders.firstOrNull {
-        it.id == preferences.getString("core_login_provider")
+        ::preferences.isInitialized && it.id == preferences.getString("core_login_provider")
     } ?: providers.loginProviders.first()
 
     override fun setSettings(settings: Settings) {
@@ -195,65 +240,190 @@ open class NeptuneCore : CombineExtension(), LoginClient.WebView, LoginClient.Cu
         super.setSettings(settings)
     }
 
-    override suspend fun getSettingItems(): List<Setting> = listOf(
-        SettingList("Login provider", "core_login_provider",
-            "Select a service, then use Add account. Connected: " +
-                providers.loginProviders.filter { it.id in sessions }.joinToString { it.name }.ifEmpty { "—" },
-            providers.loginProviders.map { it.name }, providers.loginProviders.map { it.id }, 0),
-        SettingCategory("Neptune catalog", "core_neptune_catalog", listOf(
-            SettingSwitch("Enable Upcoming Releases / Spoilers", "neptune.neptune.show_previews",
-                "Show and play upcoming releases and spoilers from Neptune", false)
-        ))
-    ) + super.getSettingItems()
-
-    // Only the host account store receives the private session payload.
-    private fun merge(id: String, users: List<User>?) = users?.map { user ->
-        val next = sessions + (id to user)
-        User("neptune_core_profile", "Neptune Core",
-            subtitle = providers.all.filter { it.id in next }.joinToString { it.name },
-            extras = next.mapValues { Json.encodeToString(it.value) })
+    override suspend fun getSettingItems(): List<Setting> {
+        val legacy: List<Setting> = if (hostManagedLogin) emptyList() else listOf(
+            SettingList("Login provider", "core_login_provider",
+                "Select a service, then use Add account. Connected: " +
+                    providers.loginProviders.filter { it.id in accounts.connected() }
+                        .joinToString { it.name }.ifEmpty { "—" },
+                providers.loginProviders.map { it.name }, providers.loginProviders.map { it.id }, 0)
+        )
+        return legacy + listOf(
+            SettingCategory("Neptune catalog", "core_neptune_catalog", listOf(
+                SettingSwitch("Enable Upcoming Releases / Spoilers", "neptune.neptune.show_previews",
+                    "Show and play upcoming releases and spoilers from Neptune", false)
+            ))
+        ) + super.getSettingItems()
     }
 
-    override val webViewRequest: WebViewRequest<List<User>> get() {
-        val selected = target
-        val request = (selected.client as LoginClient.WebView).webViewRequest
-        return when (request) {
+    // Versioned host bridge. Only the exact neptune_core extension opts into it.
+    fun coreLoginApiVersion(): Int = 1
+    fun coreLoginProviders(): Map<String, String> = providers.loginProviders.associate { it.id to it.name }
+    fun coreLoginConnectedProviders(): Set<String> = accounts.connected()
+    fun coreLoginSetHostManaged(enabled: Boolean) { hostManagedLogin = enabled }
+    fun coreLoginWithoutProvider(providerId: String): User? = accounts.without(providerId)
+
+    @Synchronized fun coreLoginCancel(providerId: String) {
+        val provider = requireNotNull(providers.loginProviders.firstOrNull { it.id == providerId }) {
+            "Unknown login provider"
+        }
+        (provider.client as LoginClient).setLoginUser(accounts.snapshot()[providerId])
+    }
+
+    // Each adapter captures its own provider; changing the legacy selector cannot reroute it.
+    // Connected providers return null, so a capable host must not open another login window.
+    fun coreLoginClient(providerId: String): LoginClient? {
+        val native = providers.loginProviders.firstOrNull { it.id == providerId }?.client ?: return null
+        if (providerId in accounts.connected()) return null
+        return when {
+            native is LoginClient.WebView && native is LoginClient.CustomInput ->
+                object : LoginClient.WebView, LoginClient.CustomInput {
+                    override val webViewRequest get() = boundWebView(providerId, native.webViewRequest)
+                    override val forms get() = native.forms
+                    override suspend fun onLogin(key: String, data: Map<String, String?>): List<User> =
+                        accounts.merged(providerId, native.onLogin(key, data)).orEmpty()
+                    override fun setLoginUser(user: User?) = this@NeptuneCore.setLoginUser(user)
+                    override suspend fun getCurrentUser(): User? = accounts.publicProfile()
+                }
+            native is LoginClient.WebView -> object : LoginClient.WebView {
+                override val webViewRequest get() = boundWebView(providerId, native.webViewRequest)
+                override fun setLoginUser(user: User?) = this@NeptuneCore.setLoginUser(user)
+                override suspend fun getCurrentUser(): User? = accounts.publicProfile()
+            }
+            native is LoginClient.CustomInput -> object : LoginClient.CustomInput {
+                override val forms get() = native.forms
+                override suspend fun onLogin(key: String, data: Map<String, String?>): List<User> =
+                    accounts.merged(providerId, native.onLogin(key, data)).orEmpty()
+                override fun setLoginUser(user: User?) = this@NeptuneCore.setLoginUser(user)
+                override suspend fun getCurrentUser(): User? = accounts.publicProfile()
+            }
+            else -> null
+        }
+    }
+
+    private fun boundWebView(id: String, request: WebViewRequest<List<User>>): WebViewRequest<List<User>> =
+        when (request) {
             is WebViewRequest.Cookie -> object : WebViewRequest.Cookie<List<User>> by request {
                 override suspend fun onStop(url: NetworkRequest, cookie: String) =
-                    merge(selected.id, request.onStop(url, cookie))
+                    accounts.merged(id, request.onStop(url, cookie))
             }
             is WebViewRequest.Headers -> object : WebViewRequest.Headers<List<User>> by request {
                 override suspend fun onStop(requests: List<NetworkRequest>) =
-                    merge(selected.id, request.onStop(requests))
+                    accounts.merged(id, request.onStop(requests))
             }
             else -> error("Unsupported provider login")
         }
-    }
 
-    override val forms get() = if (target.id == "deezer") providers.deezer.forms else emptyList()
+    // Compatibility path for older apps only; the new host uses coreLoginClient(id).
+    override val webViewRequest: WebViewRequest<List<User>> get() {
+        val selected = target
+        return boundWebView(selected.id, (selected.client as LoginClient.WebView).webViewRequest)
+    }
+    override val forms get() = (target.client as? LoginClient.CustomInput)?.forms.orEmpty()
     override suspend fun onLogin(key: String, data: Map<String, String?>): List<User> {
-        require(target.id == "deezer")
-        return merge("deezer", providers.deezer.onLogin(key, data)).orEmpty()
+        val selected = target
+        val input = selected.client as? LoginClient.CustomInput ?: error("Provider has no custom login form")
+        return accounts.merged(selected.id, input.onLogin(key, data)).orEmpty()
     }
 
     @Synchronized override fun setLoginUser(user: User?) {
-        val next = providers.loginProviders.mapNotNull { p ->
-            user?.extras?.get(p.id)?.let { p.id to Json.decodeFromString<User>(it) }
-        }.toMap()
-        for (p in providers.loginProviders) {
-            if (user == null || next[p.id] != sessions[p.id]) {
-                (p.client as LoginClient).setLoginUser(next[p.id])
+        val next = accounts.decode(user)
+        val before = accounts.snapshot()
+        val touched = mutableListOf<LocalMusic>()
+        try {
+            for (p in providers.loginProviders) {
+                if (user == null || next[p.id] != before[p.id]) {
+                    touched.add(p)
+                    (p.client as LoginClient).setLoginUser(next[p.id])
+                }
             }
+            accounts.apply(next)
+        } catch (_: Exception) {
+            for (p in touched.asReversed()) runCatching {
+                (p.client as LoginClient).setLoginUser(before[p.id])
+            }
+            throw IllegalStateException("Unable to apply Neptune Core account")
         }
-        sessions = next
     }
 
-    override suspend fun getCurrentUser(): User? = if (sessions.isEmpty()) null else
-        User("neptune_core_profile", "Neptune Core", subtitle = sessions.keys.joinToString())
+    // Never expose provider session extras in the public current-user surface.
+    override suspend fun getCurrentUser(): User? = accounts.publicProfile()
 
     override suspend fun onInitialize() {
         providers.soundcloud.onInitialize()
         providers.neptune.onInitialize()
+    }
+}
+''')
+core_test = core/'ext/src/coreTest/kotlin/dev/brahmkshatriya/echo/extension/CoreAccountsTest.kt'
+core_test.parent.mkdir(parents=True, exist_ok=True)
+core_test.write_text('''package dev.brahmkshatriya.echo.extension
+
+import dev.brahmkshatriya.echo.common.models.User
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import org.junit.Assert.*
+import org.junit.Test
+
+class CoreAccountsTest {
+    private val names = linkedMapOf("spotify" to "Spotify", "deezer" to "Deezer",
+        "Youtube_music" to "YouTube Music", "soundcloud" to "SoundCloud")
+    private val spotify = User("s", "Spotify test", extras = mapOf("fake_token" to "s-test"))
+    private val deezer = User("d", "Deezer test", extras = mapOf("fake_token" to "d-test"))
+    private val youtube = User("y", "YouTube test", extras = mapOf("fake_token" to "y-test"))
+
+    @Test fun legacyDev2ProfileRestoresWithoutLeakingExtras() {
+        val store = CoreAccounts(names)
+        val legacy = User("neptune_core_profile", "Neptune Core", extras = mapOf(
+            "spotify" to Json.encodeToString(spotify), "deezer" to Json.encodeToString(deezer)))
+        store.apply(store.decode(legacy))
+        assertEquals(setOf("spotify", "deezer"), store.connected())
+        assertEquals(spotify, store.snapshot()["spotify"])
+        val visible = requireNotNull(store.publicProfile())
+        assertEquals("Spotify, Deezer", visible.subtitle)
+        assertTrue(visible.extras.isEmpty())
+    }
+
+    @Test fun addLoginPreservesOtherProvidersUntilCommitted() {
+        val store = CoreAccounts(names)
+        store.apply(mapOf("spotify" to spotify, "deezer" to deezer))
+        val candidate = requireNotNull(store.merged("Youtube_music", listOf(youtube))).single()
+        assertEquals(setOf("spotify", "deezer"), store.connected())
+        assertEquals("neptune_core_profile", candidate.id)
+        store.apply(store.decode(candidate))
+        assertEquals(mapOf("spotify" to spotify, "deezer" to deezer, "Youtube_music" to youtube), store.snapshot())
+    }
+
+    @Test fun disconnectOnlySelectedAndLastReturnsNull() {
+        val store = CoreAccounts(names)
+        store.apply(mapOf("spotify" to spotify, "deezer" to deezer))
+        val replacement = requireNotNull(store.without("deezer"))
+        assertEquals(setOf("spotify", "deezer"), store.connected())
+        store.apply(store.decode(replacement))
+        assertEquals(mapOf("spotify" to spotify), store.snapshot())
+        assertNull(store.without("spotify"))
+        store.apply(store.decode(null))
+        assertTrue(store.connected().isEmpty())
+        assertNull(store.publicProfile())
+    }
+
+    @Test fun cancelledAndEmptyResultsDoNotChangeAccounts() {
+        val store = CoreAccounts(names)
+        store.apply(mapOf("spotify" to spotify))
+        assertNull(store.merged("deezer", null))
+        assertTrue(requireNotNull(store.merged("deezer", emptyList())).isEmpty())
+        assertEquals(mapOf("spotify" to spotify), store.snapshot())
+        assertThrows(IllegalArgumentException::class.java) { store.without("neptune") }
+        assertThrows(IllegalArgumentException::class.java) { store.merged("tidal", listOf(deezer)) }
+    }
+
+    @Test fun malformedStoredAccountIsRejectedWithoutReplacingState() {
+        val store = CoreAccounts(names)
+        store.apply(mapOf("spotify" to spotify))
+        val malformed = User("neptune_core_profile", "Neptune Core", extras = mapOf("deezer" to "invalid-test-payload"))
+        val failure = assertThrows(IllegalArgumentException::class.java) { store.decode(malformed) }
+        assertEquals("Invalid stored session for deezer", failure.message)
+        assertEquals(mapOf("spotify" to spotify), store.snapshot())
     }
 }
 ''')
@@ -262,11 +432,11 @@ with (core/'gradle.properties').open('a') as f:
 extId=neptune_core
 extClass=ADNeptuneCore
 extName=Neptune Core
-extVersionName=v1.0.0-dev.2
+extVersionName=v1.0.0-dev.3
 extIconUrl=https://raw.githubusercontent.com/thenewgessiko/neptune-core-extension/dev/neptune-core.png
 extDescription=Spotify metadata with Deezer, YouTube Music, SoundCloud and Neptune audio
 extRepoUrl=https://github.com/thenewgessiko/neptune-core-extension
 extUpdateUrl=
 ''')
-sp.run(['bash','gradlew',':app:assembleDebug','--no-daemon','--console=plain'],cwd=core,check=True)
-shutil.copyfile(core/'app/build/outputs/apk/debug/app-debug.apk','neptune_core-v1.0.0-dev.2.eapk')
+sp.run(['bash','gradlew',':ext:test',':app:assembleDebug','--no-daemon','--console=plain'],cwd=core,check=True)
+shutil.copyfile(core/'app/build/outputs/apk/debug/app-debug.apk','neptune_core-v1.0.0-dev.3.eapk')
