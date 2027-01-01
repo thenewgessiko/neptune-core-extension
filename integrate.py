@@ -677,7 +677,7 @@ extId=neptune_core
 extClass=ADNeptuneCore
 extName=Neptune Core
 extVersionName=v1.0.0
-extIconUrl=https://raw.githubusercontent.com/thenewgessiko/neptune-core-extension/main/neptune-core.png
+extIconUrl=https://github.com/thenewgessiko/neptune-core-extension/blob/4c68ca2d960c3245071c630220e2d30c4663f257/neptune-core.png?raw=true
 extDescription=Spotify metadata with Deezer, YouTube Music, SoundCloud and Neptune audio
 extRepoUrl=https://github.com/thenewgessiko/neptune-core-extension
 extUpdateUrl=https://api.github.com/repos/thenewgessiko/neptune-core-extension/releases
