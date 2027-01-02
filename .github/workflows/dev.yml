@@ -67,6 +67,10 @@ jobs:
           assert int(diagnostic.attrib["tests"]) >= 5
           assert all(int(diagnostic.attrib.get(k, 0)) == 0 for k in ("failures", "errors", "skipped"))
           print("Core diagnostic/default tests passed:", diagnostic.attrib["tests"])
+          artist_feed = ET.parse("work/combine/ext/build/test-results/test/TEST-dev.brahmkshatriya.echo.extension.CoreArtistFeedTest.xml").getroot()
+          assert int(artist_feed.attrib["tests"]) >= 4
+          assert all(int(artist_feed.attrib.get(k, 0)) == 0 for k in ("failures", "errors", "skipped"))
+          print("Core artist feed hydration tests passed:", artist_feed.attrib["tests"])
           PY
       - uses: actions/upload-artifact@v4
         with:
