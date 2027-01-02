@@ -4,7 +4,7 @@ import subprocess as sp
 import shutil
 
 PINS = {
-    "combine": "50495549885f9db604c9b8c309e72e01196eb4d5",
+    "combine": "2f9f66887ceb11531de81f1bbbd2fb8d3bd073ec",
     "spotify": "edd3d2f7a9ff4b9cf9bef8773e5960ab5125ed13",
     "deezer": "1f30a516f7ce294dfd6272653cab4b064a77d3e1",
     "ytmusic": "e58924e21829d62aaec6ee79a3327bd5964b416b",
@@ -219,6 +219,46 @@ replace('println("CombineDEV $event")', 'println("NeptuneCoreDEV $event")')
 replace('Combine diagnostics:', 'Neptune Core diagnostics:')
 replace('val event = "${System.currentTimeMillis()} $message"', 'val event = "${System.currentTimeMillis()} ${dev.brahmkshatriya.echo.extension.CoreDiagnostics.sanitize(message)}"')
 replace("val detail = cause.message?.replace(Regex(\"\\\\s+\"), \" \")?.take(160) ?: \"(no message)\"", "val detail = errorCategory(cause)")
+# Extract the upstream hydration logic without changing its flow, so Core can test it in isolation.
+replace(r'''        // Playback can request a feed directly from a lightweight Spotify artist/user.
+        // Spotify's feed reader requires the raw overview populated by loadArtist.
+        val needsOverview = provider.id.equals("spotify", ignoreCase = true) &&
+            (artist.id.startsWith("spotify:artist:") || artist.id.startsWith("spotify:user:")) &&
+            artist.extras["raw"].isNullOrBlank()
+        val resolved = if (needsOverview) observe("metadata spotify artist feed hydration") {
+            client.loadArtist(artist).also {
+                check(!it.extras["raw"].isNullOrBlank()) {
+                    "Combine: Spotify artist overview is missing from the loaded artist."
+                }
+            }
+        } else artist
+        return filterPodcastFeed(client.loadFeed(resolved))
+    }''', r'''        return filterPodcastFeed(loadArtistFeedWithHydration(provider.id, artist, client::loadArtist, client::loadFeed) { hydrate ->
+            observe("metadata spotify artist feed hydration", hydrate)
+        })
+    }''')
+s += r'''
+// Same Spotify artist/user hydration behavior as Combine hotfix c113e07.
+internal suspend fun loadArtistFeedWithHydration(
+    providerId: String,
+    artist: Artist,
+    loadArtist: suspend (Artist) -> Artist,
+    loadFeed: suspend (Artist) -> Feed<Shelf>,
+    observeHydration: suspend (suspend () -> Artist) -> Artist = { it() }
+): Feed<Shelf> {
+    val needsOverview = providerId.equals("spotify", ignoreCase = true) &&
+        (artist.id.startsWith("spotify:artist:") || artist.id.startsWith("spotify:user:")) &&
+        artist.extras["raw"].isNullOrBlank()
+    val resolved = if (needsOverview) observeHydration {
+        loadArtist(artist).also {
+            check(!it.extras["raw"].isNullOrBlank()) {
+                "Neptune Core: Spotify artist overview is missing from the loaded artist."
+            }
+        }
+    } else artist
+    return loadFeed(resolved)
+}
+'''
 main.write_text(s)
 # Preserve the original approved logo, without resampling or changing its colors.
 logo = Path(__file__).resolve().parent / 'neptune-core.png'
@@ -230,7 +270,7 @@ shutil.copyfile(logo, icon)
 manifest = core/'app/src/main/AndroidManifest.xml'
 manifest.write_text(manifest.read_text().replace('@mipmap/echo_combine_logo', '@drawable/neptune_core_logo'))
 android_build = core/'app/build.gradle.kts'
-android_build.write_text(android_build.read_text().replace('val verCode = gitCount', 'val verCode = 5').replace('isMinifyEnabled = true', 'isMinifyEnabled = name != "debug"') + '''
+android_build.write_text(android_build.read_text().replace('val verCode = gitCount', 'val verCode = 6').replace('isMinifyEnabled = true', 'isMinifyEnabled = name != "debug"') + '''
 dependencies { implementation("com.google.re2j:re2j:1.7") }
 ''')
 wrapper = core/'app/src/main/java/dev/brahmkshatriya/echo/extension/ADCombineExtension.kt'
@@ -668,6 +708,86 @@ class CoreDiagnosticsTest {
         assertTrue(report.contains("Diagnostic snapshot unavailable"))
         assertTrue(report.contains("HTTP calls: 1"))
         assertFalse(report.contains("private exception text"))
+    }
+}
+''')
+artist_feed_test = core_test.with_name('CoreArtistFeedTest.kt')
+artist_feed_test.write_text(r'''package dev.brahmkshatriya.echo.extension
+
+import dev.brahmkshatriya.echo.common.models.Artist
+import dev.brahmkshatriya.echo.common.models.Feed
+import dev.brahmkshatriya.echo.common.models.Feed.Companion.toFeed
+import dev.brahmkshatriya.echo.common.models.Shelf
+import dev.brahmkshatriya.echo.common.models.Track
+import dev.brahmkshatriya.echo.extension.engine.loadArtistFeedWithHydration
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.*
+import org.junit.Test
+
+class CoreArtistFeedTest {
+    private class FakeArtistProvider(private val requiresRaw: Boolean = true) {
+        var artistLoads = 0
+        var observations = 0
+        var returnRaw = true
+        var receivedArtist: Artist? = null
+        val result = listOf<Shelf>(Shelf.Lists.Tracks("artist-tracks", "Songs", listOf(Track("result", "Test Track")))).toFeed()
+
+        suspend fun loadArtist(artist: Artist): Artist {
+            artistLoads++
+            return if (returnRaw) artist.copy(extras = artist.extras + ("raw" to "overview")) else artist
+        }
+
+        suspend fun loadFeed(artist: Artist): Feed<Shelf> {
+            receivedArtist = artist
+            if (requiresRaw) check(!artist.extras["raw"].isNullOrBlank())
+            return result
+        }
+
+        suspend fun feed(providerId: String, artist: Artist): Feed<Shelf> =
+            loadArtistFeedWithHydration(providerId, artist, ::loadArtist, ::loadFeed) { hydrate ->
+                observations++
+                hydrate()
+            }
+    }
+
+    @Test fun spotifyArtistAndUserFeedsHydrateLightweightItems() = runTest {
+        val provider = FakeArtistProvider()
+        for (artist in listOf(Artist("spotify:artist:test", "Artist"),
+            Artist("spotify:user:test", "User", extras = mapOf("raw" to "")))) {
+            assertSame(provider.result, provider.feed("spotify", artist))
+            assertEquals(artist.id, provider.receivedArtist?.id)
+            assertEquals("overview", provider.receivedArtist?.extras?.get("raw"))
+        }
+        assertEquals(2, provider.artistLoads)
+        assertEquals(2, provider.observations)
+    }
+
+    @Test fun spotifyArtistFeedReusesExistingOverview() = runTest {
+        val provider = FakeArtistProvider()
+        val artist = Artist("spotify:artist:test", "Artist", extras = mapOf("raw" to "existing"))
+        assertSame(provider.result, provider.feed("spotify", artist))
+        assertEquals(artist, provider.receivedArtist)
+        assertEquals(0, provider.artistLoads)
+        assertEquals(0, provider.observations)
+    }
+
+    @Test fun otherMetadataArtistFeedsAreDelegatedWithoutHydration() = runTest {
+        val provider = FakeArtistProvider(requiresRaw = false)
+        val artist = Artist("other:artist:test", "Artist")
+        assertSame(provider.result, provider.feed("metadata", artist))
+        assertEquals(artist, provider.receivedArtist)
+        assertEquals(0, provider.artistLoads)
+        assertEquals(0, provider.observations)
+    }
+
+    @Test fun spotifyArtistFeedFailsClearlyIfOverviewIsStillMissing() = runTest {
+        val provider = FakeArtistProvider().apply { returnRaw = false }
+        val error = runCatching { provider.feed("spotify", Artist("spotify:artist:test", "Artist")) }.exceptionOrNull()
+        assertTrue(error is IllegalStateException)
+        assertTrue(error?.message.orEmpty().contains("Spotify artist overview is missing"))
+        assertEquals(1, provider.artistLoads)
+        assertEquals(1, provider.observations)
+        assertNull(provider.receivedArtist)
     }
 }
 ''')
